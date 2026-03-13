@@ -132,6 +132,7 @@ function activate(context) {
         var _a;
         try {
             panel.show();
+            // Use the same chat UI, but inject editor selection as context.
             await panel.runAsk('Объясни, что делает код в выделенном фрагменте.');
         }
         catch (err) {
@@ -143,6 +144,7 @@ function activate(context) {
         var _a;
         try {
             panel.show();
+            // Use the chat UI, and let the service automatically attach the current file.
             await panel.runAsk('Объясни, что делает код в текущем файле.');
         }
         catch (err) {

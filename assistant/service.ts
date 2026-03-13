@@ -4,8 +4,11 @@ import * as vscode from 'vscode';
 import { getAssistantConfig, withDerivedDefaults } from './config';
 import { getApiKeyFromSecrets, setApiKeyInSecrets } from './yandexClient';
 import { YandexAIStudioClient } from './aiStudioClient';
+import { OpenAICompatClient } from './openaiCompatClient';
+import { detectIntentMode, getSystemPrompt, type AssistantIntentMode } from './lunaPrompts';
 import { ensureVectorStoreWithFiles } from './vectorStoreManager';
 import { KnowledgeBaseService } from '../kb/service';
+import { buildLocalWikiIndex, extractTerms, loadLocalWikiIndex, searchLocalWikiIndex } from './localWikiIndex';
 
 type ReindexMeta = {
   vectorStoreId: string;
@@ -13,8 +16,9 @@ type ReindexMeta = {
   createdAtIso: string;
 };
 
+type SourceRef = { file?: string; quote?: string; page?: number; line?: string };
+
 async function deleteFilesBestEffort(client: YandexAIStudioClient, fileIds: string[], signal?: AbortSignal): Promise<void> {
-  // Delete with small concurrency to avoid bursts.
   const concurrency = 3;
   let idx = 0;
   const workers: Promise<void>[] = [];
@@ -23,11 +27,10 @@ async function deleteFilesBestEffort(client: YandexAIStudioClient, fileIds: stri
       if (signal?.aborted) return;
       const i = idx++;
       if (i >= fileIds.length) return;
-      const id = fileIds[i];
       try {
-        await client.deleteFile(id);
+        await client.deleteFile(fileIds[i]);
       } catch {
-        // ignore (already deleted / not found / etc.)
+        // ignore
       }
     }
   };
@@ -37,19 +40,13 @@ async function deleteFilesBestEffort(client: YandexAIStudioClient, fileIds: stri
 
 export class LunaAssistantService {
   private output?: vscode.OutputChannel;
-  // Webviews can steal focus; VS Code may report activeTextEditor as undefined.
-  // Keep the last active editor so we can still grab "current file" context.
   private lastActiveEditor?: vscode.TextEditor;
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly kb: KnowledgeBaseService) {
-    // Track last active editor. This fixes the UX where the user types in the assistant webview
-    // but expects "current file" to refer to the code editor they were just working in.
-    const sub = vscode.window.onDidChangeActiveTextEditor(ed => {
+    const sub = vscode.window.onDidChangeActiveTextEditor((ed: vscode.TextEditor | undefined) => {
       if (ed) this.lastActiveEditor = ed;
     });
     this.context.subscriptions.push(sub);
-
-    // Also initialize from the current active editor (if any) at activation time.
     if (vscode.window.activeTextEditor) this.lastActiveEditor = vscode.window.activeTextEditor;
   }
 
@@ -74,19 +71,60 @@ export class LunaAssistantService {
     vscode.window.showInformationMessage('API key сохранён.');
   }
 
+  private localIndexPath(version: string): string {
+    return vscode.Uri.joinPath(this.context.globalStorageUri, 'assistant', version, 'local-wiki-index.json').fsPath;
+  }
+
+  private async askViaVibeThinker(args: {
+    systemPrompt: string;
+    userPrompt: string;
+    onDelta?: (deltaText: string) => void;
+    token?: vscode.CancellationToken;
+  }): Promise<string> {
+    const cfg = withDerivedDefaults(getAssistantConfig());
+    if (!cfg.vibeThinkerEnabled) throw new Error('VibeThinker выключен. Включите настройку luna.vibeThinker.enabled.');
+    if (!cfg.vibeThinkerBaseUrl.trim()) throw new Error('Не задан luna.vibeThinker.baseUrl.');
+    if (!cfg.vibeThinkerModel.trim()) throw new Error('Не задан luna.vibeThinker.model.');
+
+    const client = new OpenAICompatClient({
+      baseUrl: cfg.vibeThinkerBaseUrl,
+      apiKey: cfg.vibeThinkerApiKey || undefined
+    });
+
+    const messages = [
+      { role: 'system' as const, content: args.systemPrompt },
+      { role: 'user' as const, content: args.userPrompt }
+    ];
+
+    if (args.onDelta) {
+      return await client.streamChatCompletion({
+        model: cfg.vibeThinkerModel,
+        messages,
+        temperature: cfg.vibeThinkerTemperature,
+        maxTokens: cfg.vibeThinkerMaxTokens,
+        onDelta: args.onDelta,
+        signal: args.token ? abortSignalFromCancellationToken(args.token) : undefined
+      });
+    }
+
+    return await client.createChatCompletion({
+      model: cfg.vibeThinkerModel,
+      messages,
+      temperature: cfg.vibeThinkerTemperature,
+      maxTokens: cfg.vibeThinkerMaxTokens,
+      signal: args.token ? abortSignalFromCancellationToken(args.token) : undefined
+    });
+  }
+
   async reindexWiki(): Promise<void> {
     const folder = this.kb.getActiveFolder();
     if (!folder) throw new Error('Откройте папку (workspace) в VS Code.');
 
-    const baseCfg = withDerivedDefaults(getAssistantConfig());
-    if (!baseCfg.enabled) throw new Error('Ассистент выключен. Включите настройку luna.assistant.enabled.');
-
-    const apiKey = await getApiKeyFromSecrets(this.context);
-    if (!apiKey) throw new Error('API key не задан. Запустите команду “LuNA: Set Yandex API Key”.');
+    const cfg = withDerivedDefaults(getAssistantConfig());
+    if (!cfg.enabled) throw new Error('Ассистент выключен. Включите настройку luna.assistant.enabled.');
 
     const version = this.kb.getVersionForFolder(folder);
 
-    // 1) Sync wiki docs + user files from cloud (Object Storage) into local cache.
     const roots = await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
@@ -94,69 +132,75 @@ export class LunaAssistantService {
         cancellable: true
       },
       async (progress: any, token: any) => {
-        // progress/token are VS Code types; keep as any to avoid strict typings issues in this repo snapshot.
         await this.kb.syncDocs(version, progress, token);
         await this.kb.syncUserFiles(version, progress, token);
-
-        const docsRoot = this.kb.docsCacheRoot(version);
-        const userRoot = this.kb.userFilesCacheRoot(version);
-        const anyCount =
-          (await countFilesByExt(docsRoot, new Set(['.md', '.markdown', '.txt', '.pdf']))) +
-          (await countFilesByExt(userRoot, new Set(['.md', '.markdown', '.txt', '.pdf'])));
-
-        if (anyCount === 0) {
-          const kbCfg = vscode.workspace.getConfiguration('luna');
-          const bucket = kbCfg.get<string>('kb.storage.bucket', '');
-          const basePrefix = kbCfg.get<string>('kb.storage.basePrefix', 'luna-kb');
-          throw new Error(
-            `В облачной базе знаний не найдено документов для версии “${version}”.\n` +
-              `Ожидаемый путь: s3://${bucket}/${basePrefix}/${version}/docs/ (wiki) или .../${version}/user-files/ (ваши файлы)\n` +
-              `Загрузите .md/.txt/.pdf через “LuNA KB: Upload User Files (Assistant)” или проверьте, что docs/ существует.`
-          );
-        }
         return {
-          docsRoot,
-          userRoot
+          docsRoot: this.kb.docsCacheRoot(version),
+          userRoot: this.kb.userFilesCacheRoot(version)
         };
       }
     );
 
-    // 2) Create (or recreate) Vector Store + upload docs via Files API + attach them to Vector Store.
-    if (!baseCfg.yandexFolderId) {
-      throw new Error('Не задан luna.assistant.yandexFolderId (это folderId каталога Yandex Cloud).');
+    const count =
+      (await countFilesByExt(roots.docsRoot, new Set(['.md', '.markdown', '.txt']))) +
+      (await countFilesByExt(roots.userRoot, new Set(['.md', '.markdown', '.txt'])));
+    if (count === 0) {
+      throw new Error('В локальном кэше не найдено .md/.markdown/.txt документов для индексации. Сначала загрузите wiki или user-files.');
     }
 
-    const client = new YandexAIStudioClient({ apiKey, openaiProject: baseCfg.yandexFolderId });
+    const localIndexPath = this.localIndexPath(version);
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `LuNA Assistant: локальная индексация wiki (${version})`,
+        cancellable: true
+      },
+      async (progress: any, token: any) => {
+        await buildLocalWikiIndex({
+          roots: [
+            { rootAbs: roots.docsRoot, prefix: 'docs' },
+            { rootAbs: roots.userRoot, prefix: 'user-files' }
+          ],
+          indexAbsPath: localIndexPath,
+          chunkChars: 1200,
+          signal: abortSignalFromCancellationToken(token),
+          progress
+        });
+      }
+    );
 
-    // Best-effort cleanup of Files uploaded during the previous reindex for this KB version.
-    // Without this, AI Studio "Files" may accumulate duplicates over time.
+    // Preserve Yandex vector-store functionality when fully configured.
+    const apiKey = await getApiKeyFromSecrets(this.context);
+    const canDoYandex = !!(apiKey && cfg.yandexFolderId && cfg.generationModelUri);
+    if (!canDoYandex) {
+      vscode.window.showInformationMessage(`LuNA Assistant: локальный индекс wiki готов (${version}). Облачный Yandex индекс пропущен.`);
+      return;
+    }
+
+    const client = new YandexAIStudioClient({ apiKey: apiKey!, openaiProject: cfg.yandexFolderId });
     const metaKey = `luna.assistant.reindexMeta.${version}`;
     const prevMeta = this.context.globalState.get<ReindexMeta>(metaKey);
-    if (prevMeta?.uploadedFileIds?.length) {
+    if (cfg.recreateVectorStoreOnReindex && prevMeta?.vectorStoreId) {
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: `LuNA Assistant: очистка старых файлов AI Studio (${version})`,
-          cancellable: false
+          title: `LuNA Assistant: удаление старого Vector Store (${version})`,
+          cancellable: true
         },
-        async () => {
-          // 1) Delete previous vector store (best-effort). This helps ensure old content stops being retrieved.
-          if (prevMeta.vectorStoreId) {
-            try {
-              await client.deleteVectorStore(prevMeta.vectorStoreId);
-            } catch {
-              // ignore
-            }
+        async (_progress: any, token: any) => {
+          try {
+            await client.deleteVectorStore(prevMeta.vectorStoreId);
+          } catch {
+            // ignore
           }
-          // 2) Delete uploaded files (best-effort). Ignore errors (already deleted / in use / etc.).
-          await deleteFilesBestEffort(client, prevMeta.uploadedFileIds);
+          await deleteFilesBestEffort(client, prevMeta.uploadedFileIds || [], abortSignalFromCancellationToken(token));
         }
       );
     }
 
     const storedKey = `luna.assistant.vectorStoreId.${version}`;
-    const cfgVectorStoreId = baseCfg.vectorStoreId || this.context.globalState.get<string>(storedKey) || '';
-    const cfgWithVectorStore = { ...baseCfg, vectorStoreId: cfgVectorStoreId };
+    const cfgVectorStoreId = cfg.vectorStoreId || this.context.globalState.get<string>(storedKey) || '';
+    const cfgWithVectorStore = { ...cfg, vectorStoreId: cfgVectorStoreId };
 
     const res = await vscode.window.withProgress(
       {
@@ -165,7 +209,6 @@ export class LunaAssistantService {
         cancellable: true
       },
       async (progress: any, token: any) => {
-        // progress/token are VS Code types; keep as any to avoid strict typings issues in this repo snapshot.
         return await ensureVectorStoreWithFiles({
           client,
           cfg: cfgWithVectorStore,
@@ -187,27 +230,73 @@ export class LunaAssistantService {
       createdAtIso: new Date().toISOString()
     } satisfies ReindexMeta);
 
-    vscode.window.showInformationMessage(`LuNA Assistant: Vector Store готов (${version}). vectorStoreId=${res.vectorStoreId}`);
+    vscode.window.showInformationMessage(`LuNA Assistant: локальный индекс и Vector Store готовы (${version}).`);
   }
 
   async ask(question: string, onDelta?: (deltaText: string) => void): Promise<string> {
-    question = await this.maybeAugmentQuestionWithEditorContext(question);
+    const originalQuestion = String(question ?? '').trim();
+    const preparedQuestion = await this.maybeAugmentQuestionWithEditorContext(originalQuestion);
+    const cfg = withDerivedDefaults(getAssistantConfig());
+    if (!cfg.enabled) throw new Error('Ассистент выключен. Включите настройку luna.assistant.enabled.');
+
+    if (cfg.vibeThinkerEnabled) {
+      return await this.askLocalWithWiki(originalQuestion, preparedQuestion, onDelta);
+    }
+
+    return await this.askViaYandex(preparedQuestion, onDelta);
+  }
+
+  private async askLocalWithWiki(originalQuestion: string, preparedQuestion: string, onDelta?: (deltaText: string) => void): Promise<string> {
+    const folder = this.kb.getActiveFolder();
+    const version = this.kb.getVersionForFolder(folder);
+    const idx = await loadLocalWikiIndex(this.localIndexPath(version));
+
+    const hasSelection = preparedQuestion.includes('выделенный фрагмент');
+    const hasFileContext = preparedQuestion.includes('текущий файл');
+    const mode = detectIntentMode(originalQuestion, hasSelection, hasFileContext);
+
+    const extraTerms = extractTerms(preparedQuestion).slice(0, 24);
+    const hits = idx ? searchLocalWikiIndex(idx, `${originalQuestion}\n${preparedQuestion}`, 6, extraTerms) : [];
+    const contextBlock = hits.length
+      ? [
+          'Retrieved context from Luna wiki / local knowledge base. Use it as the primary source of truth when relevant.',
+          'If the retrieved context is insufficient, say so explicitly.',
+          '',
+          ...hits.map((h, i) => {
+            const heading = h.chunk.heading ? ` | ${h.chunk.heading}` : '';
+            return `[Source ${i + 1}: ${h.chunk.sourcePath}${heading}]\n${h.chunk.text}`;
+          })
+        ].join('\n\n')
+      : 'No retrieved wiki context was found. Answer using only the user question and any attached file context. If wiki context is needed, say so explicitly.';
+
+    const userPrompt = [
+      contextBlock,
+      '',
+      'User request:',
+      originalQuestion || preparedQuestion,
+      '',
+      'Attached editor/file context:',
+      preparedQuestion === originalQuestion ? '(none)' : preparedQuestion.slice(originalQuestion.length).trim() || '(none)'
+    ].join('\n');
+
+    const answer = await this.askViaVibeThinker({
+      systemPrompt: getSystemPrompt(mode),
+      userPrompt,
+      onDelta
+    });
+
+    return formatAnswerWithLocalSources(answer, hits.map(h => h.chunk.sourcePath));
+  }
+
+  private async askViaYandex(question: string, onDelta?: (deltaText: string) => void): Promise<string> {
     const folder = this.kb.getActiveFolder();
     if (!folder) throw new Error('Откройте папку (workspace) в VS Code.');
 
-    const baseCfg = withDerivedDefaults(getAssistantConfig());
-    if (!baseCfg.enabled) throw new Error('Ассистент выключен. Включите настройку luna.assistant.enabled.');
-
+    const cfg = withDerivedDefaults(getAssistantConfig());
     const apiKey = await getApiKeyFromSecrets(this.context);
     if (!apiKey) throw new Error('API key не задан. Запустите команду “LuNA: Set Yandex API Key”.');
-
-    if (!baseCfg.generationModelUri) {
-      throw new Error('Не задан luna.assistant.generationModelUri (например gpt://<folderId>/yandexgpt-lite/latest).');
-    }
-
-    if (!baseCfg.yandexFolderId) {
-      throw new Error('Не задан luna.assistant.yandexFolderId (это folderId каталога Yandex Cloud).');
-    }
+    if (!cfg.generationModelUri) throw new Error('Не задан luna.assistant.generationModelUri.');
+    if (!cfg.yandexFolderId) throw new Error('Не задан luna.assistant.yandexFolderId.');
 
     const version = this.kb.getVersionForFolder(folder);
     const vectorStoreId = this.context.globalState.get<string>(`luna.assistant.vectorStoreId.${version}`);
@@ -215,27 +304,13 @@ export class LunaAssistantService {
       throw new Error('Vector Store для текущей версии базы знаний не найден. Сначала выполните “LuNA: Reindex Knowledge Base for Assistant”.');
     }
 
-    if (!baseCfg.yandexFolderId) {
-      throw new Error('Не задан luna.assistant.yandexFolderId (это folderId каталога Yandex Cloud).');
-    }
-    const client = new YandexAIStudioClient({ apiKey, openaiProject: baseCfg.yandexFolderId });
-
-    const instruction =
-      'Ты — технический ассистент по языку LuNA. ' +
-      'Отвечай по-русски. ' +
-      'Если используешь сведения из базы знаний, указывай источники (файлы/страницы) и не выдумывай. ' +
-      'Если ответа в базе знаний нет — честно скажи об этом и предложи, какие документы стоит дополнить.';
-
+    const client = new YandexAIStudioClient({ apiKey, openaiProject: cfg.yandexFolderId });
+    const instruction = 'Ты — технический ассистент по LuNA. Отвечай по-русски. Опирайся на базу знаний и указывай источники.';
     const tools: any[] = [
-      {
-        type: 'file_search',
-        vector_store_ids: [vectorStoreId],
-        max_num_results: baseCfg.searchMaxResults || 6
-      }
+      { type: 'file_search', vector_store_ids: [vectorStoreId], max_num_results: cfg.searchMaxResults || 6 }
     ];
-    if (baseCfg.enableWebSearch) tools.push({ type: 'web_search' });
+    if (cfg.enableWebSearch) tools.push({ type: 'web_search' });
 
-    // Persist conversation per workspace folder via previous_response_id.
     const convKey = `luna.assistant.previousResponseId.${folder.uri.toString()}`;
     const previous = this.context.globalState.get<string>(convKey) || undefined;
 
@@ -244,7 +319,7 @@ export class LunaAssistantService {
 
     await client.streamResponse(
       {
-        model: baseCfg.generationModelUri,
+        model: cfg.generationModelUri,
         previous_response_id: previous,
         input: [
           { role: 'system', content: [{ type: 'input_text', text: instruction }] },
@@ -255,9 +330,7 @@ export class LunaAssistantService {
       },
       (evt: any) => {
         if (!evt || typeof evt !== 'object') return;
-        if (evt.type === 'error') {
-          throw new Error(evt.message || 'Response stream error');
-        }
+        if (evt.type === 'error') throw new Error(evt.message || 'Response stream error');
         if (evt.type === 'response.output_text.delta') {
           const d = evt.delta ?? evt.delt ?? '';
           if (d) {
@@ -265,16 +338,13 @@ export class LunaAssistantService {
             onDelta?.(String(d));
           }
         }
-        if (evt.type === 'response.completed') {
-          finalResponse = evt.response;
-        }
+        if (evt.type === 'response.completed') finalResponse = evt.response;
       }
     );
 
     if (!finalResponse) {
-      // Fallback (should not normally happen): request without stream.
       finalResponse = await client.createResponse({
-        model: baseCfg.generationModelUri,
+        model: cfg.generationModelUri,
         previous_response_id: previous,
         input: [
           { role: 'system', content: [{ type: 'input_text', text: instruction }] },
@@ -287,65 +357,27 @@ export class LunaAssistantService {
 
     const { text, sources } = extractAnswerAndSources(finalResponse);
     finalText = text || finalText;
-
     if (finalResponse?.id) {
       void this.context.globalState.update(convKey, String(finalResponse.id));
     }
-
     return formatAnswerWithSources(finalText, sources);
   }
 
-
-  /**
-   * Если пользователь пишет в окне ассистента фразы вроде "в текущем файле" / "в открытой программе" /
-   * "в редакторе" (или про выделение), то мы автоматически прикладываем текст из активного редактора.
-   * Это убирает необходимость копировать код руками в чат.
-   */
   private async maybeAugmentQuestionWithEditorContext(question: string): Promise<string> {
     const q = String(question ?? '').trim();
     if (!q) return q;
 
-    // Triggers (RU + a bit of EN).
-    // NOTE: Do NOT use \b word boundaries for Russian text.
-    // JS regex word boundaries are ASCII-centric and won't reliably match Cyrillic words.
-    // Use normalized substring triggers instead.
     const qNorm = q.toLowerCase();
-    const wantSelection =
-      [
-        'в выделенном',
-        'в выделении',
-        'в выделенном фрагменте',
-        'в выделенном коде',
-        'selected code',
-        'selection'
-      ].some(p => qNorm.includes(p));
-    const wantFile =
-      [
-        'в текущем файле',
-        'в текущей программе',
-        'в открытой программе',
-        'в открытом файле',
-        'в активном файле',
-        'в активном редакторе',
-        'в редакторе',
-        'current file',
-        'open file',
-        'active editor'
-      ].some(p => qNorm.includes(p));
+    const wantSelection = ['в выделенном', 'в выделении', 'в выделенном фрагменте', 'в выделенном коде', 'selected code', 'selection'].some(p => qNorm.includes(p));
+    const wantFile = ['в текущем файле', 'в текущей программе', 'в открытой программе', 'в открытом файле', 'в активном файле', 'в активном редакторе', 'в редакторе', 'current file', 'open file', 'active editor'].some(p => qNorm.includes(p));
 
     if (!wantSelection && !wantFile) return q;
 
-    // In WebView-based UIs VS Code may report activeTextEditor as undefined.
-    // Fallback to the last active editor, and then to any visible text editor.
-    const editor =
-      vscode.window.activeTextEditor ||
-      this.lastActiveEditor ||
-      vscode.window.visibleTextEditors.find(e => e?.document?.uri?.scheme === 'file');
+    const editor = vscode.window.activeTextEditor || this.lastActiveEditor || vscode.window.visibleTextEditors.find((e: vscode.TextEditor) => e?.document?.uri?.scheme === 'file');
     if (!editor) return q;
 
     const doc = editor.document;
-    const baseCfg = withDerivedDefaults(getAssistantConfig());
-
+    const cfg = withDerivedDefaults(getAssistantConfig());
     let code = '';
     let rangeStr = '';
 
@@ -360,148 +392,48 @@ export class LunaAssistantService {
       return q;
     }
 
-    code = clampTextByChars(code, baseCfg.editorContextMaxChars || 20000);
+    code = clampTextByChars(code, cfg.editorContextMaxChars || 20000);
     if (!code.trim()) return q;
 
     const filePath = vscode.workspace.asRelativePath(doc.uri, false);
     const language = doc.languageId;
     const fence = guessFence(language, filePath);
-
-    const header =
-      wantSelection && editor.selection && !editor.selection.isEmpty
-        ? `
-
----
-Контекст из активного редактора (выделенный фрагмент)
-Файл: ${filePath}
-Диапазон: ${rangeStr}
-Язык/тип: ${language}
-
-Код:
-
-`
-        : `
-
----
-Контекст из активного редактора (текущий файл)
-Файл: ${filePath}
-Диапазон: ${rangeStr}
-Язык/тип: ${language}
-
-Код:
-
-`;
-
+    const header = wantSelection && editor.selection && !editor.selection.isEmpty
+      ? `\n\n---\nКонтекст из активного редактора (выделенный фрагмент)\nФайл: ${filePath}\nДиапазон: ${rangeStr}\nЯзык/тип: ${language}\n\nКод:\n\n`
+      : `\n\n---\nКонтекст из активного редактора (текущий файл)\nФайл: ${filePath}\nДиапазон: ${rangeStr}\nЯзык/тип: ${language}\n\nКод:\n\n`;
     return q + header + '```' + fence + '\n' + code + '\n```';
   }
-
-
 
   async explainSelection(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor) throw new Error('Нет активного редактора.');
-
-    const doc = editor.document;
-    if (!isExplainSupported(doc)) {
-      throw new Error('Explain поддерживается только для файлов .fa и .cpp/.h/.hpp.');
-    }
-
     const sel = editor.selection;
-    const selected = sel && !sel.isEmpty ? doc.getText(sel) : '';
-    if (!selected.trim()) throw new Error('Нужно выделить фрагмент кода для объяснения.');
-
-    const baseCfg = withDerivedDefaults(getAssistantConfig());
-    if (!baseCfg.enabled) throw new Error('Ассистент выключен. Включите luna.assistant.enabled.');
-
-    const apiKey = await getApiKeyFromSecrets(this.context);
-    if (!apiKey) throw new Error('API key не задан. Запустите команду “LuNA: Set Yandex API Key”.');
-
-    if (!baseCfg.generationModelUri) {
-      throw new Error('Не задан luna.assistant.generationModelUri. Пример: gpt://<folderId>/yandexgpt-lite/latest');
-    }
-
-    if (!baseCfg.yandexFolderId) {
-      throw new Error('Не задан luna.assistant.yandexFolderId (это folderId каталога Yandex Cloud).');
-    }
-
-    const code = clampTextByChars(selected, baseCfg.codeExplainMaxChars || 16000);
-
-    const filePath = vscode.workspace.asRelativePath(doc.uri, false);
-    const language = doc.languageId;
-    const rangeStr = `L${sel.start.line + 1}:${sel.start.character + 1}–L${sel.end.line + 1}:${sel.end.character + 1}`;
-
-    const system =
-      'Ты — ассистент разработчика. Объясняй код понятно и по делу. ' +
-      'Если видишь проблемы/ошибки — перечисли их отдельно. ' +
-      'Если можно улучшить — предложи конкретные варианты. ' +
-      'Если не хватает контекста — скажи, что именно нужно.';
-
-    const user =
-      `Задача: объясни выделенный фрагмент кода.\n` +
-      `Файл: ${filePath}\n` +
-      `Диапазон: ${rangeStr}\n` +
-      `Язык/тип: ${language}\n\n` +
-      `Код:\n` +
-      '```' +
-      guessFence(language, filePath) +
-      '\n' +
-      code +
-      '\n```';
-
-    if (!baseCfg.yandexFolderId) {
-      throw new Error('Не задан luna.assistant.yandexFolderId (это folderId каталога Yandex Cloud).');
-    }
-    const client = new YandexAIStudioClient({ apiKey, openaiProject: baseCfg.yandexFolderId });
-    const version = this.kb.getVersionForFolder(this.kb.getActiveFolder()!);
-    const vectorStoreId = this.context.globalState.get<string>(`luna.assistant.vectorStoreId.${version}`);
-    if (!vectorStoreId) {
-      throw new Error('Vector Store для текущей версии базы знаний не найден. Сначала выполните “LuNA: Reindex Knowledge Base for Assistant”.');
-    }
-
-    const answer = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'LuNA: Explain selection', cancellable: true },
-      async (_progress: any, token: any) => {
-        void _progress;
-        const tools: any[] = [
-          { type: 'file_search', vector_store_ids: [vectorStoreId], max_num_results: baseCfg.searchMaxResults || 6 }
-        ];
-        if (baseCfg.enableWebSearch) tools.push({ type: 'web_search' });
-
-        const resp = await client.createResponse({
-          model: baseCfg.generationModelUri,
-          input: [{ role: 'user', content: [{ type: 'input_text', text: `${system}\n\n${user}` }] }],
-          tools,
-          tool_choice: 'auto'
-        });
-        const { text, sources } = extractAnswerAndSources(resp);
-        return formatAnswerWithSources(text, sources);
-      }
-    );
-
-    this.getOutput().appendLine(`--- Explain Selection: ${filePath} (${rangeStr}) ---`);
+    if (!sel || sel.isEmpty) throw new Error('Нужно выделить фрагмент кода для объяснения.');
+    const answer = await this.ask('Объясни, что делает код в выделенном фрагменте.');
     this.getOutput().appendLine(answer.trim());
-    this.getOutput().appendLine('');
     this.getOutput().show(true);
   }
 
-  /**
-   * Called when LuNA KB version for a workspace folder changes.
-   * We drop all "tails" from the previous version: conversation state and vector store.
-   */
+  async explainFile(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) throw new Error('Нет активного редактора.');
+    const answer = await this.ask('Объясни, что делает код в текущем файле.');
+    this.getOutput().appendLine(answer.trim());
+    this.getOutput().show(true);
+  }
+
   async handleVersionChange(folder: vscode.WorkspaceFolder, oldVersion: string, newVersion: string): Promise<void> {
-    // 1) Reset conversation context for this workspace.
     const convKey = `luna.assistant.previousResponseId.${folder.uri.toString()}`;
     await this.context.globalState.update(convKey, undefined as any);
 
-    // 2) Best-effort delete previous version vector store, so it can't be used by mistake.
     const oldVsKey = `luna.assistant.vectorStoreId.${oldVersion}`;
     const oldVsId = this.context.globalState.get<string>(oldVsKey) || '';
     if (oldVsId) {
       try {
-        const baseCfg = withDerivedDefaults(getAssistantConfig());
+        const cfg = withDerivedDefaults(getAssistantConfig());
         const apiKey = await getApiKeyFromSecrets(this.context);
-        if (apiKey && baseCfg.yandexFolderId) {
-          const client = new YandexAIStudioClient({ apiKey, openaiProject: baseCfg.yandexFolderId });
+        if (apiKey && cfg.yandexFolderId) {
+          const client = new YandexAIStudioClient({ apiKey, openaiProject: cfg.yandexFolderId });
           await client.deleteVectorStore(oldVsId);
         }
       } catch {
@@ -510,117 +442,28 @@ export class LunaAssistantService {
       await this.context.globalState.update(oldVsKey, undefined as any);
     }
 
-    // 3) Remove local caches for the old version (wiki + user-files).
     try {
       await fs.rm(this.kb.docsCacheRoot(oldVersion), { recursive: true, force: true } as any);
       await fs.rm(this.kb.userFilesCacheRoot(oldVersion), { recursive: true, force: true } as any);
+      await fs.rm(this.localIndexPath(oldVersion), { force: true } as any);
     } catch {
       // ignore
     }
 
-    // 4) Force reindex for the new version (don’t accidentally use stale ID).
     const newVsKey = `luna.assistant.vectorStoreId.${newVersion}`;
     await this.context.globalState.update(newVsKey, undefined as any);
-
-    vscode.window.showInformationMessage(
-      `LuNA version changed: ${oldVersion} → ${newVersion}. Please run “LuNA: Reindex Knowledge Base for Assistant”.`
-    );
-  }
-
-  async explainFile(): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) throw new Error('Нет активного редактора.');
-
-    const doc = editor.document;
-    if (!isExplainSupported(doc)) {
-      throw new Error('Explain поддерживается только для файлов .fa и .cpp/.h/.hpp.');
-    }
-
-    const baseCfg = withDerivedDefaults(getAssistantConfig());
-    if (!baseCfg.enabled) throw new Error('Ассистент выключен. Включите luna.assistant.enabled.');
-
-    const apiKey = await getApiKeyFromSecrets(this.context);
-    if (!apiKey) throw new Error('API key не задан. Запустите команду “LuNA: Set Yandex API Key”.');
-
-    if (!baseCfg.generationModelUri) {
-      throw new Error('Не задан luna.assistant.generationModelUri. Пример: gpt://<folderId>/yandexgpt-lite/latest');
-    }
-
-    if (!baseCfg.yandexFolderId) {
-      throw new Error('Не задан luna.assistant.yandexFolderId (это folderId каталога Yandex Cloud).');
-    }
-
-    const filePath = vscode.workspace.asRelativePath(doc.uri, false);
-    const language = doc.languageId;
-
-    const code = clampTextByChars(doc.getText(), baseCfg.codeExplainMaxChars || 16000);
-
-    const system =
-      'Ты — ассистент разработчика. Объясни файл: назначение, структура, важные функции/классы, ' +
-      'как это работает, типичные ошибки и места для улучшений. ' +
-      'Если файл слишком большой и обрезан — скажи, чего не хватает.';
-
-    const user =
-      `Задача: объясни файл целиком.\n` +
-      `Файл: ${filePath}\n` +
-      `Язык/тип: ${language}\n\n` +
-      `Код:\n` +
-      '```' +
-      guessFence(language, filePath) +
-      '\n' +
-      code +
-      '\n```';
-
-    if (!baseCfg.yandexFolderId) {
-      throw new Error('Не задан luna.assistant.yandexFolderId (это folderId каталога Yandex Cloud).');
-    }
-    const client = new YandexAIStudioClient({ apiKey, openaiProject: baseCfg.yandexFolderId });
-    const version = this.kb.getVersionForFolder(this.kb.getActiveFolder()!);
-    const vectorStoreId = this.context.globalState.get<string>(`luna.assistant.vectorStoreId.${version}`);
-    if (!vectorStoreId) {
-      throw new Error('Vector Store для текущей версии базы знаний не найден. Сначала выполните “LuNA: Reindex Knowledge Base for Assistant”.');
-    }
-
-    const answer = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'LuNA: Explain file', cancellable: true },
-      async (_progress: any, token: any) => {
-        void _progress;
-        const tools: any[] = [
-          { type: 'file_search', vector_store_ids: [vectorStoreId], max_num_results: baseCfg.searchMaxResults || 6 }
-        ];
-        if (baseCfg.enableWebSearch) tools.push({ type: 'web_search' });
-
-        const resp = await client.createResponse({
-          model: baseCfg.generationModelUri,
-          input: [{ role: 'user', content: [{ type: 'input_text', text: `${system}\n\n${user}` }] }],
-          tools,
-          tool_choice: 'auto'
-        });
-        const { text, sources } = extractAnswerAndSources(resp);
-        return formatAnswerWithSources(text, sources);
-      }
-    );
-
-    this.getOutput().appendLine(`--- Explain File: ${filePath} ---`);
-    this.getOutput().appendLine(answer.trim());
-    this.getOutput().appendLine('');
-    this.getOutput().show(true);
+    vscode.window.showInformationMessage(`LuNA version changed: ${oldVersion} → ${newVersion}. Please run “LuNA: Reindex Knowledge Base for Assistant”.`);
   }
 
   private getOutput(): vscode.OutputChannel {
-    if (!this.output) {
-      this.output = vscode.window.createOutputChannel('LuNA Assistant');
-    }
+    if (!this.output) this.output = vscode.window.createOutputChannel('LuNA Assistant');
     return this.output;
   }
 }
 
-type SourceRef = { file?: string; quote?: string; page?: number; line?: string };
-
 function extractAnswerAndSources(resp: any): { text: string; sources: SourceRef[] } {
   const sources: SourceRef[] = [];
   const texts: string[] = [];
-
   const output = resp?.output || resp?.output_items || [];
   for (const item of output) {
     if (item?.type !== 'message') continue;
@@ -629,10 +472,8 @@ function extractAnswerAndSources(resp: any): { text: string; sources: SourceRef[
       if (part?.type === 'output_text') {
         const t = String(part?.text || '');
         if (t) texts.push(t);
-
         const anns = part?.annotations || [];
         for (const a of anns) {
-          // File citations usually provide filename, plus optional page/line.
           const file = a?.filename || a?.file?.filename || a?.file_name || a?.file_id || undefined;
           const quote = a?.quote || a?.text || undefined;
           const page = typeof a?.page_number === 'number' ? a.page_number : typeof a?.page === 'number' ? a.page : undefined;
@@ -642,7 +483,6 @@ function extractAnswerAndSources(resp: any): { text: string; sources: SourceRef[
       }
     }
   }
-
   return { text: texts.join('').trim(), sources: dedupeSources(sources) };
 }
 
@@ -659,92 +499,56 @@ function dedupeSources(srcs: SourceRef[]): SourceRef[] {
 }
 
 function formatAnswerWithSources(answer: string, sources: SourceRef[]): string {
-  const a = (answer || '').trim();
-  if (!sources?.length) return a;
-
-  const lines: string[] = [];
-  lines.push(a);
-  lines.push('');
-  lines.push('Источники:');
-  for (const s of sources.slice(0, 12)) {
-    const parts: string[] = [];
-    if (s.file) parts.push(s.file);
-    if (typeof s.page === 'number') parts.push(`стр. ${s.page}`);
-    if (s.line) parts.push(String(s.line));
-    const head = parts.length ? parts.join(', ') : 'файл';
-    if (s.quote) {
-      const q = String(s.quote).replace(/\s+/g, ' ').trim();
-      lines.push(`- ${head}: “${q.slice(0, 220)}${q.length > 220 ? '…' : ''}”`);
-    } else {
-      lines.push(`- ${head}`);
-    }
-  }
-  if (sources.length > 12) lines.push(`- …и ещё ${sources.length - 12} источник(ов)`);
-  return lines.join('\n');
+  const base = (answer || '').trim();
+  if (!sources.length) return base;
+  const srcText = sources
+    .map((s, i) => `${i + 1}. ${s.file || 'unknown'}${s.page ? ` (p.${s.page})` : ''}${s.line ? ` [${s.line}]` : ''}`)
+    .join('\n');
+  return `${base}\n\nИсточники:\n${srcText}`;
 }
 
-function isExplainSupported(doc: vscode.TextDocument): boolean {
-  const fsPath = doc.uri.fsPath.toLowerCase();
-  if (fsPath.endsWith('.fa')) return true;
-  if (fsPath.endsWith('.cpp') || fsPath.endsWith('.cc') || fsPath.endsWith('.cxx')) return true;
-  if (fsPath.endsWith('.h') || fsPath.endsWith('.hpp') || fsPath.endsWith('.hh')) return true;
-  return false;
+function formatAnswerWithLocalSources(answer: string, sources: string[]): string {
+  const uniq = Array.from(new Set(sources.filter(Boolean)));
+  if (!uniq.length) return (answer || '').trim();
+  return `${(answer || '').trim()}\n\nИсточники (локальный индекс):\n${uniq.map((s, i) => `${i + 1}. ${s}`).join('\n')}`;
 }
 
-function clampTextByChars(s: string, maxChars: number): string {
-  if (s.length <= maxChars) return s;
-  return s.slice(0, maxChars) + `\n\n/* …TRUNCATED: original length ${s.length} chars, limit ${maxChars}… */`;
+function clampTextByChars(text: string, maxChars: number): string {
+  if (!text || text.length <= maxChars) return text;
+  return text.slice(0, maxChars) + '\n\n[... text truncated ...]';
 }
 
-async function countFilesByExt(rootAbs: string, exts: Set<string>): Promise<number> {
-  try {
-    const st = await fs.stat(rootAbs);
-    if (!st.isDirectory()) return 0;
-  } catch {
-    return 0;
-  }
+function guessFence(language: string, filePath: string): string {
+  if (language === 'cpp' || /\.(cc|cpp|cxx|hpp|hh|h)$/i.test(filePath)) return 'cpp';
+  if (language === 'luna' || /\.fa$/i.test(filePath)) return 'luna';
+  return language || '';
+}
 
+async function countFilesByExt(root: string, exts: Set<string>): Promise<number> {
   let count = 0;
-  const stack: string[] = [rootAbs];
-  while (stack.length) {
-    const dir = stack.pop()!;
+  async function walk(dir: string): Promise<void> {
     let entries: any[];
     try {
-      entries = await fs.readdir(dir, { withFileTypes: true } as any);
+      entries = await fs.readdir(dir, { withFileTypes: true });
     } catch {
-      continue;
+      return;
     }
-    for (const e of entries) {
-      const p = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        stack.push(p);
-      } else if (e.isFile()) {
+    for (const e of entries as any) {
+      const abs = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(abs);
+      else if (e.isFile()) {
         const ext = path.extname(e.name).toLowerCase();
         if (exts.has(ext)) count++;
       }
     }
   }
+  await walk(root);
   return count;
 }
 
-function guessFence(languageId: string, filePath: string): string {
-  const fp = filePath.toLowerCase();
-  if (fp.endsWith('.fa')) return 'luna';
-  if (languageId.includes('cpp') || fp.endsWith('.cpp') || fp.endsWith('.hpp') || fp.endsWith('.h')) return 'cpp';
-  return '';
-}
-
-/**
- * Convert VS Code CancellationToken -> AbortSignal (for fetch()).
- * Works on Node 18+ (VS Code extension host).
- */
 function abortSignalFromCancellationToken(token: vscode.CancellationToken): AbortSignal | undefined {
-  if (!token) return undefined;
-  const ac = new AbortController();
-  if (token.isCancellationRequested) {
-    ac.abort();
-    return ac.signal;
-  }
-  token.onCancellationRequested(() => ac.abort());
-  return ac.signal;
+  const c = new AbortController();
+  if (token.isCancellationRequested) c.abort();
+  token.onCancellationRequested(() => c.abort());
+  return c.signal;
 }

@@ -52,6 +52,14 @@ function getAssistantConfig() {
         docEmbeddingModelUri: cfg.get('assistant.docEmbeddingModelUri', ''),
         queryEmbeddingModelUri: cfg.get('assistant.queryEmbeddingModelUri', ''),
         generationModelUri: cfg.get('assistant.generationModelUri', ''),
+        vibeThinkerEnabled: cfg.get('vibeThinker.enabled', false),
+        vibeThinkerBaseUrl: cfg.get('vibeThinker.baseUrl', 'http://127.0.0.1:11434/v1'),
+        vibeThinkerModel: cfg.get('vibeThinker.model', 'VibeThinker'),
+        vibeThinkerApiKey: cfg.get('vibeThinker.apiKey', ''),
+        vibeThinkerPreferForExplain: cfg.get('vibeThinker.preferForExplain', true),
+        vibeThinkerRouteEditorContextQueries: cfg.get('vibeThinker.routeEditorContextQueries', true),
+        vibeThinkerTemperature: clamp(cfg.get('vibeThinker.temperature', 0.6), 0, 2),
+        vibeThinkerMaxTokens: clamp(cfg.get('vibeThinker.maxTokens', 4096), 128, 65536),
         codeExplainMaxChars: clamp(cfg.get('assistant.codeExplain.maxChars', 16000), 2000, 200000),
         editorContextMaxChars: clamp(cfg.get('assistant.editorContext.maxChars', 20000), 2000, 400000)
     };

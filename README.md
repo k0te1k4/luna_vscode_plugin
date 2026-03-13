@@ -118,6 +118,47 @@ Authorization: Api-Key <API_key>
 
 
 
+
+
+## VibeThinker (локальный/внешний reasoning backend)
+
+В плагин добавлена опциональная поддержка **VibeThinker** через **OpenAI-compatible API**. Самый простой сценарий — запуск модели через **Ollama** и указание URL `http://127.0.0.1:11434/v1`.
+
+### Для чего используется VibeThinker
+
+VibeThinker в этом плагине применяется не как замена RAG/базы знаний, а как специализированный backend для **анализа LuNA-кода**:
+
+* `LuNA: Explain Selection`
+* `LuNA: Explain File`
+* запросы в чат ассистента вида `в текущем файле ...` / `в выделении ...`
+
+### Настройки VibeThinker
+
+В `Settings` доступны параметры:
+
+* `luna.vibeThinker.enabled` — включить VibeThinker;
+* `luna.vibeThinker.baseUrl` — base URL OpenAI-compatible API;
+* `luna.vibeThinker.model` — имя модели;
+* `luna.vibeThinker.apiKey` — опциональный API key;
+* `luna.vibeThinker.preferForExplain` — использовать VibeThinker для команд Explain;
+* `luna.vibeThinker.routeEditorContextQueries` — отправлять запросы из чата с контекстом редактора в VibeThinker;
+* `luna.vibeThinker.temperature` — температура;
+* `luna.vibeThinker.maxTokens` — лимит ответа.
+
+### Пример конфигурации для Ollama
+
+```json
+{
+  "luna.vibeThinker.enabled": true,
+  "luna.vibeThinker.baseUrl": "http://127.0.0.1:11434/v1",
+  "luna.vibeThinker.model": "VibeThinker",
+  "luna.vibeThinker.preferForExplain": true,
+  "luna.vibeThinker.routeEditorContextQueries": true
+}
+```
+
+Если VibeThinker включён, команды Explain будут в первую очередь использовать его. Если он выключен, плагин работает по прежней схеме через Yandex AI Studio и базу знаний.
+
 ## Настройка Object Storage
 
 1. Создайте bucket в Yandex Object Storage.

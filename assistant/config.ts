@@ -30,6 +30,17 @@ export type AssistantConfig = {
   docEmbeddingModelUri: string;
   queryEmbeddingModelUri: string;
   generationModelUri: string;
+
+  /** Optional local/remote reasoning backend for LuNA code analysis (e.g. VibeThinker via Ollama/OpenAI-compatible API). */
+  vibeThinkerEnabled: boolean;
+  vibeThinkerBaseUrl: string;
+  vibeThinkerModel: string;
+  vibeThinkerApiKey: string;
+  vibeThinkerPreferForExplain: boolean;
+  vibeThinkerRouteEditorContextQueries: boolean;
+  vibeThinkerTemperature: number;
+  vibeThinkerMaxTokens: number;
+
   codeExplainMaxChars: number;
   editorContextMaxChars: number;
 };
@@ -50,6 +61,14 @@ export function getAssistantConfig(): AssistantConfig {
     docEmbeddingModelUri: cfg.get<string>('assistant.docEmbeddingModelUri', ''),
     queryEmbeddingModelUri: cfg.get<string>('assistant.queryEmbeddingModelUri', ''),
     generationModelUri: cfg.get<string>('assistant.generationModelUri', ''),
+    vibeThinkerEnabled: cfg.get<boolean>('vibeThinker.enabled', false),
+    vibeThinkerBaseUrl: cfg.get<string>('vibeThinker.baseUrl', 'http://127.0.0.1:11434/v1'),
+    vibeThinkerModel: cfg.get<string>('vibeThinker.model', 'VibeThinker'),
+    vibeThinkerApiKey: cfg.get<string>('vibeThinker.apiKey', ''),
+    vibeThinkerPreferForExplain: cfg.get<boolean>('vibeThinker.preferForExplain', true),
+    vibeThinkerRouteEditorContextQueries: cfg.get<boolean>('vibeThinker.routeEditorContextQueries', true),
+    vibeThinkerTemperature: clamp(cfg.get<number>('vibeThinker.temperature', 0.6), 0, 2),
+    vibeThinkerMaxTokens: clamp(cfg.get<number>('vibeThinker.maxTokens', 4096), 128, 65536),
     codeExplainMaxChars: clamp(cfg.get<number>('assistant.codeExplain.maxChars', 16000), 2000, 200000),
     editorContextMaxChars: clamp(cfg.get<number>('assistant.editorContext.maxChars', 20000), 2000, 400000)
   };

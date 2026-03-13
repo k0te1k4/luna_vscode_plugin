@@ -319,6 +319,50 @@
           "default": "",
           "description": "Model URI для генерации ответа. Пример: gpt://<folder_ID>/yandexgpt/latest (уточните в AI Studio)."
         },
+        "luna.vibeThinker.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Включить локальный/внешний reasoning backend VibeThinker для анализа LuNA-кода. Подходит для explain/fix задач по .fa и ucodes.cpp."
+        },
+        "luna.vibeThinker.baseUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434/v1",
+          "description": "Base URL OpenAI-compatible API для VibeThinker. Для Ollama обычно http://127.0.0.1:11434/v1."
+        },
+        "luna.vibeThinker.model": {
+          "type": "string",
+          "default": "VibeThinker",
+          "description": "Имя модели VibeThinker в OpenAI-compatible backend (например VibeThinker, vibethinker:latest и т.п.)."
+        },
+        "luna.vibeThinker.apiKey": {
+          "type": "string",
+          "default": "",
+          "description": "Опциональный API key для OpenAI-compatible backend. Для локального Ollama обычно пусто."
+        },
+        "luna.vibeThinker.preferForExplain": {
+          "type": "boolean",
+          "default": true,
+          "description": "Если включено, команды Explain Selection/File будут сначала использовать VibeThinker вместо облачного генератора."
+        },
+        "luna.vibeThinker.routeEditorContextQueries": {
+          "type": "boolean",
+          "default": true,
+          "description": "Если включено, запросы в чат ассистента с фразами вроде “в текущем файле/в выделении” будут маршрутизироваться в VibeThinker."
+        },
+        "luna.vibeThinker.temperature": {
+          "type": "number",
+          "default": 0.6,
+          "minimum": 0,
+          "maximum": 2,
+          "description": "Температура генерации для VibeThinker. Для детерминированного code reasoning обычно 0.6."
+        },
+        "luna.vibeThinker.maxTokens": {
+          "type": "number",
+          "default": 4096,
+          "minimum": 128,
+          "maximum": 65536,
+          "description": "Максимум токенов ответа от VibeThinker."
+        },
         "luna.assistant.codeExplain.maxChars": {
           "type": "number",
           "default": 16000,

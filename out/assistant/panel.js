@@ -55,14 +55,13 @@ class AssistantPanel {
         const webview = this.panel.webview;
         webview.html = getHtml();
         webview.onDidReceiveMessage(async (msg) => {
-            var _a, _b;
+            var _a, _b, _c;
             try {
                 if ((msg === null || msg === void 0 ? void 0 : msg.type) === 'ask') {
                     const q = String((_a = msg.question) !== null && _a !== void 0 ? _a : '').trim();
                     if (!q)
                         return;
                     const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-                    // Tell UI to create a placeholder message that we'll stream into.
                     webview.postMessage({ type: 'answerStart', requestId });
                     const a = await this.cb.onAsk(q, deltaText => {
                         webview.postMessage({ type: 'answerDelta', requestId, delta: deltaText });
@@ -73,19 +72,25 @@ class AssistantPanel {
                     await this.cb.onReindex();
                     webview.postMessage({ type: 'system', text: '✅ Индекс базы знаний обновлён.' });
                 }
+                else if ((msg === null || msg === void 0 ? void 0 : msg.type) === 'previewMarkdown') {
+                    const raw = String((_b = msg.text) !== null && _b !== void 0 ? _b : '');
+                    const content = raw.trim() || '_Ответ ассистента пуст._';
+                    const doc = await vscode.workspace.openTextDocument({
+                        language: 'markdown',
+                        content
+                    });
+                    await vscode.window.showTextDocument(doc, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+                    await vscode.commands.executeCommand('markdown.showPreviewToSide', doc.uri);
+                }
             }
             catch (e) {
-                webview.postMessage({ type: 'error', text: (_b = e === null || e === void 0 ? void 0 : e.message) !== null && _b !== void 0 ? _b : String(e) });
+                webview.postMessage({ type: 'error', text: (_c = e === null || e === void 0 ? void 0 : e.message) !== null && _c !== void 0 ? _c : String(e) });
             }
         });
     }
-
-    /**
-     * Run an "ask" from the extension side (e.g. from a command), but render the result inside the chat panel.
-     */
     async runAsk(question) {
-        var _a, _b;
-        const q = String((_a = question) !== null && _a !== void 0 ? _a : '').trim();
+        var _a;
+        const q = String(question !== null && question !== void 0 ? question : '').trim();
         if (!q)
             return;
         if (!this.panel)
@@ -103,13 +108,12 @@ class AssistantPanel {
             webview.postMessage({ type: 'answerDone', requestId, answer: a });
         }
         catch (e) {
-            webview.postMessage({ type: 'error', text: (_b = e === null || e === void 0 ? void 0 : e.message) !== null && _b !== void 0 ? _b : String(e) });
+            webview.postMessage({ type: 'error', text: (_a = e === null || e === void 0 ? void 0 : e.message) !== null && _a !== void 0 ? _a : String(e) });
         }
     }
 }
 exports.AssistantPanel = AssistantPanel;
 function getHtml() {
-    // Minimal webview UI (no frameworks).
     return `<!doctype html>
 <html lang="ru">
 <head>
@@ -132,6 +136,7 @@ function getHtml() {
 <body>
   <header>
     <h1>LuNA AI Assistant (RAG по базе знаний)</h1>
+    <button id="previewMd">Preview last answer</button>
     <button id="reindex">Reindex knowledge base</button>
   </header>
   <div id="log"></div>
@@ -145,6 +150,9 @@ function getHtml() {
     const q = document.getElementById('q');
     const btn = document.getElementById('ask');
     const reindex = document.getElementById('reindex');
+    const previewMd = document.getElementById('previewMd');
+
+    let lastAssistantText = '';
 
     function add(text, cls) {
       const p = document.createElement('p');
@@ -171,9 +179,13 @@ function getHtml() {
       add('⏳ Перестраиваю индекс базы знаний…');
       vscode.postMessage({ type: 'reindex' });
     });
+    previewMd.addEventListener('click', () => {
+      vscode.postMessage({ type: 'previewMarkdown', text: lastAssistantText });
+    });
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
+      if (msg?.type === 'user') add(msg.text, 'me');
       if (msg?.type === 'answerStart') {
         const el = add('Ассистент: ', '');
         streaming.set(msg.requestId, { el, text: '' });
@@ -183,6 +195,7 @@ function getHtml() {
         if (s) {
           s.text += (msg.delta || '');
           s.el.textContent = 'Ассистент: ' + s.text;
+          lastAssistantText = s.text;
           log.scrollTop = log.scrollHeight;
         }
       }
@@ -191,9 +204,12 @@ function getHtml() {
         if (s) {
           const finalText = (msg.answer || '').trim();
           s.el.textContent = 'Ассистент: ' + finalText;
+          lastAssistantText = finalText || s.text || '';
           streaming.delete(msg.requestId);
         } else {
-          add('Ассистент: ' + (msg.answer||''));
+          const finalText = msg.answer || '';
+          add('Ассистент: ' + finalText);
+          lastAssistantText = finalText;
         }
       }
       if (msg?.type === 'user') add(msg.text, 'me');
@@ -201,7 +217,7 @@ function getHtml() {
       if (msg?.type === 'error') add('Ошибка: ' + msg.text, 'err');
     });
 
-    add('Подсказка: можно писать “в текущем файле/в открытой программе/в редакторе” — ассистент сам приложит код из активного редактора. Если ассистент выключен, включите настройку luna.assistant.enabled и задайте API key командой “LuNA: Set Yandex API Key”.');
+    add('Подсказка: чат остаётся сырым и максимально стабильным. Кнопка Preview last answer открывает последний ответ ассистента в штатном markdown preview VS Code. Если ассистент выключен, включите настройку luna.assistant.enabled и настройте backend.');
   </script>
 </body>
 </html>`;

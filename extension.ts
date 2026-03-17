@@ -68,7 +68,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   const panel = new AssistantPanel(context, {
     onAsk: async (q, onDelta) => assistant.ask(q, onDelta),
-    onReindex: async () => assistant.reindexWiki()
+    onReindex: async () => assistant.reindexWiki(),
+    onCheckStandard: async onDelta => assistant.checkCodeAgainstStandard(onDelta)
   });
 
   // --- Commands (MUST match package.json exactly) ---
@@ -102,6 +103,16 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('luna.assistant.setApiKey', async () => {
       try {
         await assistant.setApiKeyInteractively();
+      } catch (err: any) {
+        vscode.window.showErrorMessage(err?.message ?? String(err));
+      }
+    }),
+
+
+    vscode.commands.registerCommand('luna.assistant.checkStandard', async () => {
+      try {
+        panel.show();
+        await panel.runCheckStandard();
       } catch (err: any) {
         vscode.window.showErrorMessage(err?.message ?? String(err));
       }

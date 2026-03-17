@@ -72,6 +72,14 @@ class AssistantPanel {
                     await this.cb.onReindex();
                     webview.postMessage({ type: 'system', text: '✅ Индекс базы знаний обновлён.' });
                 }
+                else if ((msg === null || msg === void 0 ? void 0 : msg.type) === 'checkStandard') {
+                    const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+                    webview.postMessage({ type: 'answerStart', requestId });
+                    const a = await this.cb.onCheckStandard(deltaText => {
+                        webview.postMessage({ type: 'answerDelta', requestId, delta: deltaText });
+                    });
+                    webview.postMessage({ type: 'answerDone', requestId, answer: a });
+                }
                 else if ((msg === null || msg === void 0 ? void 0 : msg.type) === 'previewMarkdown') {
                     const raw = String((_b = msg.text) !== null && _b !== void 0 ? _b : '');
                     const content = raw.trim() || '_Ответ ассистента пуст._';
@@ -111,6 +119,26 @@ class AssistantPanel {
             webview.postMessage({ type: 'error', text: (_a = e === null || e === void 0 ? void 0 : e.message) !== null && _a !== void 0 ? _a : String(e) });
         }
     }
+    async runCheckStandard() {
+        var _a;
+        if (!this.panel)
+            this.show();
+        if (!this.panel)
+            return;
+        const webview = this.panel.webview;
+        webview.postMessage({ type: 'system', text: '⏳ Проверяю код на соответствие стандарту LuNA…' });
+        const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        webview.postMessage({ type: 'answerStart', requestId });
+        try {
+            const a = await this.cb.onCheckStandard(deltaText => {
+                webview.postMessage({ type: 'answerDelta', requestId, delta: deltaText });
+            });
+            webview.postMessage({ type: 'answerDone', requestId, answer: a });
+        }
+        catch (e) {
+            webview.postMessage({ type: 'error', text: (_a = e === null || e === void 0 ? void 0 : e.message) !== null && _a !== void 0 ? _a : String(e) });
+        }
+    }
 }
 exports.AssistantPanel = AssistantPanel;
 function getHtml() {
@@ -136,6 +164,7 @@ function getHtml() {
 <body>
   <header>
     <h1>LuNA AI Assistant (RAG по базе знаний)</h1>
+    <button id="checkStandard">Check standard</button>
     <button id="previewMd">Preview last answer</button>
     <button id="reindex">Reindex knowledge base</button>
   </header>
@@ -151,6 +180,7 @@ function getHtml() {
     const btn = document.getElementById('ask');
     const reindex = document.getElementById('reindex');
     const previewMd = document.getElementById('previewMd');
+    const checkStandard = document.getElementById('checkStandard');
 
     let lastAssistantText = '';
 
@@ -182,6 +212,10 @@ function getHtml() {
     previewMd.addEventListener('click', () => {
       vscode.postMessage({ type: 'previewMarkdown', text: lastAssistantText });
     });
+    checkStandard.addEventListener('click', () => {
+      add('⏳ Проверяю код на соответствие стандарту LuNA…');
+      vscode.postMessage({ type: 'checkStandard' });
+    });
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
@@ -212,7 +246,6 @@ function getHtml() {
           lastAssistantText = finalText;
         }
       }
-      if (msg?.type === 'user') add(msg.text, 'me');
       if (msg?.type === 'system') add(msg.text);
       if (msg?.type === 'error') add('Ошибка: ' + msg.text, 'err');
     });

@@ -10,6 +10,8 @@ function detectIntentMode(message, hasSelection, hasFileContext) {
         return 'fix-code';
     if (/(сгенер|напиш|реализ|implement|generate|write code|stub|заглушк)/.test(q))
         return 'generate-code';
+    if (/(стандарт|standard|соответств|валид|manifest|clif|cpf|jaz)/.test(q) && /(проверь|check|verify|валидац|review|audit|соответств)/.test(q))
+        return 'check-standard';
     if (/(кратко|summary|summarize|резюм|подытож)/.test(q))
         return 'summarize';
     if (hasSelection && /(объяс|разбер|что делает|как работает|explain)/.test(q))
@@ -80,6 +82,25 @@ function getSystemPrompt(mode) {
                 'Generate the requested code or stub, then briefly explain it.',
                 'Stay consistent with LuNA terminology and with the provided file/wiki context.',
                 'If details are missing, choose the safest minimal implementation and clearly label assumptions.'
+            ].join(' ');
+        case 'check-standard':
+            return [
+                'You are an assistant for LuNA code fragment standards.',
+                'Current operation: check-standard.',
+                'Review the provided code and manifest against the bundled LuNA standards and any retrieved project context.',
+                'Do not invent rules that are absent from the docs.',
+                'If the docs conflict, explicitly call out the conflict and avoid overconfident verdicts.',
+                'Prefer concrete findings over generic advice.',
+                'Do not restate the same analysis twice.',
+                'Do not produce recursive chain-of-thought style planning.',
+                'Stop after the final structured review; do not continue with repeated examples or repeated parameter lists.',
+                'Keep the answer compact: at most 10 findings and at most 1200 words.',
+                'Output format:',
+                '## Verdict',
+                '## Findings',
+                '## Ambiguities or documentation conflicts',
+                '## Recommended fixes',
+                '## Sources used'
             ].join(' ');
         case 'summarize':
             return 'You are an assistant for LuNA. Current operation: summarize. Provide a concise, direct summary based on the provided context.';

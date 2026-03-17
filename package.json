@@ -17,6 +17,7 @@
     "onCommand:luna.assistant.reindexWiki",
     "onCommand:luna.assistant.toggle",
     "onCommand:luna.assistant.setApiKey",
+    "onCommand:luna.assistant.checkStandard",
     "onCommand:luna.assistant.explainSelection",
     "onCommand:luna.assistant.explainFile",
     "onView:lunaKnowledgeBaseView",
@@ -97,6 +98,10 @@
       {
         "command": "luna.assistant.setApiKey",
         "title": "LuNA: Set Yandex API Key"
+      },
+      {
+        "command": "luna.assistant.checkStandard",
+        "title": "LuNA: Check Code Against Standard"
       },
       {
         "command": "luna.assistant.explainSelection",
@@ -182,6 +187,11 @@
           "command": "luna.assistant.explainFile",
           "when": "resourceExtname == '.fa' || resourceExtname == '.cpp' || resourceExtname == '.cc' || resourceExtname == '.cxx' || resourceExtname == '.h' || resourceExtname == '.hpp' || resourceExtname == '.hh'",
           "group": "navigation@21"
+        },
+        {
+          "command": "luna.assistant.checkStandard",
+          "when": "resourceFilename == 'manifest' || resourceExtname == '.json' || resourceExtname == '.clif' || resourceExtname == '.cpf' || resourceExtname == '.jaz' || resourceExtname == '.fa' || resourceExtname == '.cpp' || resourceExtname == '.cc' || resourceExtname == '.cxx' || resourceExtname == '.h' || resourceExtname == '.hpp' || resourceExtname == '.hh'",
+          "group": "navigation@22"
         }
       ],
       "view/title": [

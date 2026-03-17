@@ -43,10 +43,10 @@ const sync_1 = require("./sync");
 const projectsView_1 = require("./projectsView");
 const pdf_1 = require("./pdf");
 class KnowledgeBaseService {
+    get cfg() { return (0, config_1.getKbConfig)(); }
     constructor(context, storage) {
         this.context = context;
         this.storage = storage;
-        this.cfg = (0, config_1.getKbConfig)();
     }
     getActiveFolder() {
         var _a, _b;

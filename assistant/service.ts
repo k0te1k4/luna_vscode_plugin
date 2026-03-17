@@ -5,10 +5,11 @@ import { getAssistantConfig, withDerivedDefaults } from './config';
 import { getApiKeyFromSecrets, setApiKeyInSecrets } from './yandexClient';
 import { YandexAIStudioClient } from './aiStudioClient';
 import { OpenAICompatClient } from './openaiCompatClient';
-import { detectIntentMode, getSystemPrompt, type AssistantIntentMode } from './lunaPrompts';
+import { detectIntentMode, getSystemPrompt } from './lunaPrompts';
 import { ensureVectorStoreWithFiles } from './vectorStoreManager';
 import { KnowledgeBaseService } from '../kb/service';
 import { buildLocalWikiIndex, extractTerms, loadLocalWikiIndex, searchLocalWikiIndex } from './localWikiIndex';
+import { buildStandardCheckKnowledgeBlock, loadBundledStandards } from './standards';
 
 type ReindexMeta = {
   vectorStoreId: string;
@@ -17,6 +18,12 @@ type ReindexMeta = {
 };
 
 type SourceRef = { file?: string; quote?: string; page?: number; line?: string };
+type StandardCheckContext = {
+  summary: string;
+  promptBlock: string;
+  sourceLabels: string[];
+  queryHint: string;
+};
 
 async function deleteFilesBestEffort(client: YandexAIStudioClient, fileIds: string[], signal?: AbortSignal): Promise<void> {
   const concurrency = 3;
@@ -96,24 +103,60 @@ export class LunaAssistantService {
       { role: 'user' as const, content: args.userPrompt }
     ];
 
-    if (args.onDelta) {
-      return await client.streamChatCompletion({
-        model: cfg.vibeThinkerModel,
-        messages,
-        temperature: cfg.vibeThinkerTemperature,
-        maxTokens: cfg.vibeThinkerMaxTokens,
-        onDelta: args.onDelta,
-        signal: args.token ? abortSignalFromCancellationToken(args.token) : undefined
-      });
+    const baseSignal = args.token ? abortSignalFromCancellationToken(args.token) : undefined;
+    const controller = new AbortController();
+    if (baseSignal) {
+      if (baseSignal.aborted) controller.abort();
+      else baseSignal.addEventListener('abort', () => controller.abort(), { once: true });
     }
 
-    return await client.createChatCompletion({
+    let streamed = '';
+    let loopStopped = false;
+    const loopNote = '\n\n[Ответ был принудительно остановлен, потому что модель начала циклически повторять один и тот же текст.]';
+
+    if (args.onDelta) {
+      try {
+        const result = await client.streamChatCompletion({
+          model: cfg.vibeThinkerModel,
+          messages,
+          temperature: cfg.vibeThinkerTemperature,
+          maxTokens: cfg.vibeThinkerMaxTokens,
+          onDelta: (deltaText) => {
+            if (!deltaText) return;
+            streamed += deltaText;
+            args.onDelta?.(deltaText);
+            if (!loopStopped && detectLoopingOutput(streamed)) {
+              loopStopped = true;
+              const trimmed = trimRepeatedTail(streamed);
+              if (trimmed !== streamed) {
+                const suffix = trimmed.slice(Math.max(0, streamed.length));
+                if (suffix) args.onDelta?.(suffix);
+                streamed = trimmed;
+              }
+              args.onDelta?.(loopNote);
+              streamed += loopNote;
+              controller.abort();
+            }
+          },
+          signal: controller.signal
+        });
+        return sanitizeVibeThinkerAnswer(loopStopped ? streamed : result || streamed, loopStopped);
+      } catch (e: any) {
+        if (loopStopped || isAbortLikeError(e)) {
+          return sanitizeVibeThinkerAnswer(streamed, loopStopped);
+        }
+        throw e;
+      }
+    }
+
+    const full = await client.createChatCompletion({
       model: cfg.vibeThinkerModel,
       messages,
       temperature: cfg.vibeThinkerTemperature,
       maxTokens: cfg.vibeThinkerMaxTokens,
-      signal: args.token ? abortSignalFromCancellationToken(args.token) : undefined
+      signal: controller.signal
     });
+    return sanitizeVibeThinkerAnswer(full, false);
   }
 
   async reindexWiki(): Promise<void> {
@@ -169,7 +212,6 @@ export class LunaAssistantService {
       }
     );
 
-    // Preserve Yandex vector-store functionality when fully configured.
     const apiKey = await getApiKeyFromSecrets(this.context);
     const canDoYandex = !!(apiKey && cfg.yandexFolderId && cfg.generationModelUri);
     if (!canDoYandex) {
@@ -239,11 +281,84 @@ export class LunaAssistantService {
     const cfg = withDerivedDefaults(getAssistantConfig());
     if (!cfg.enabled) throw new Error('Ассистент выключен. Включите настройку luna.assistant.enabled.');
 
-    if (cfg.vibeThinkerEnabled) {
+    const hasSelection = preparedQuestion.includes('выделенный фрагмент');
+    const hasFileContext = preparedQuestion.includes('текущий файл');
+    const mode = detectIntentMode(originalQuestion, hasSelection, hasFileContext);
+    const shouldUseVibe = this.shouldUseVibeThinker(mode, originalQuestion, preparedQuestion, cfg);
+
+    if (shouldUseVibe) {
       return await this.askLocalWithWiki(originalQuestion, preparedQuestion, onDelta);
     }
 
     return await this.askViaYandex(preparedQuestion, onDelta);
+  }
+
+  async checkCodeAgainstStandard(onDelta?: (deltaText: string) => void): Promise<string> {
+    const cfg = withDerivedDefaults(getAssistantConfig());
+    if (!cfg.enabled) throw new Error('Ассистент выключен. Включите настройку luna.assistant.enabled.');
+
+    const ctx = await this.collectStandardCheckContext();
+    const docs = await loadBundledStandards(this.context);
+    if (!docs.length) throw new Error('Не удалось загрузить встроенные файлы стандартов LuNA.');
+
+    const standardsBlock = buildStandardCheckKnowledgeBlock(docs, 14000);
+    const version = this.kb.getVersionForFolder(this.kb.getActiveFolder());
+    const idx = await loadLocalWikiIndex(this.localIndexPath(version));
+    const extraTerms = extractTerms(`${ctx.queryHint}\n${ctx.promptBlock}`).slice(0, 24);
+    const hits = idx ? searchLocalWikiIndex(idx, ctx.queryHint, 4, extraTerms) : [];
+    const wikiBlock = hits.length
+      ? [
+          'Additional retrieved project/KB context:',
+          ...hits.map((h, i) => {
+            const heading = h.chunk.heading ? ` | ${h.chunk.heading}` : '';
+            return `[KB ${i + 1}: ${h.chunk.sourcePath}${heading}]\n${h.chunk.text}`;
+          })
+        ].join('\n\n')
+      : 'Additional retrieved project/KB context: none.';
+
+    const userPrompt = [
+      standardsBlock,
+      '',
+      wikiBlock,
+      '',
+      'Code and related project context to audit:',
+      ctx.promptBlock,
+      '',
+      'Task:',
+      'Check this code against the LuNA standards. Focus on CLIF, CPF, JAZ and the generic code fragment rules when applicable.',
+      'Distinguish between hard violations, likely violations, missing context, and contradictions inside the standards themselves.',
+      'When suggesting a fix, keep it concrete and minimal.'
+    ].join('\n');
+
+    let answer = '';
+    if (cfg.vibeThinkerEnabled) {
+      answer = await this.askViaVibeThinker({
+        systemPrompt: getSystemPrompt('check-standard'),
+        userPrompt,
+        onDelta
+      });
+    } else {
+      answer = await this.askViaYandex(userPrompt, onDelta, 'Ты — технический ассистент по стандартам LuNA. Отвечай по-русски. Проверяй код на соответствие стандарту, не придумывай правила и явно помечай противоречия документации.');
+    }
+
+    const sourceLabels = [
+      ...ctx.sourceLabels,
+      ...docs.map(d => `bundled-standard:${d.name}`),
+      ...hits.map(h => `kb:${h.chunk.sourcePath}`)
+    ];
+    return formatAnswerWithLocalSources(answer, sourceLabels);
+  }
+
+  private shouldUseVibeThinker(mode: string, originalQuestion: string, preparedQuestion: string, cfg: ReturnType<typeof withDerivedDefaults>): boolean {
+    if (!cfg.vibeThinkerEnabled) return false;
+    if (mode === 'check-standard') return true;
+
+    const hasEditorContext = preparedQuestion !== originalQuestion;
+    if (hasEditorContext && cfg.vibeThinkerRouteEditorContextQueries) return true;
+    if (['explain-file', 'explain-selection', 'fix-code', 'generate-code'].includes(mode)) return cfg.vibeThinkerPreferForExplain;
+
+    const hasYandexConfigured = !!(cfg.generationModelUri && cfg.yandexFolderId);
+    return !hasYandexConfigured;
   }
 
   private async askLocalWithWiki(originalQuestion: string, preparedQuestion: string, onDelta?: (deltaText: string) => void): Promise<string> {
@@ -280,7 +395,7 @@ export class LunaAssistantService {
     ].join('\n');
 
     const answer = await this.askViaVibeThinker({
-      systemPrompt: getSystemPrompt(mode),
+      systemPrompt: getSystemPrompt(mode as any),
       userPrompt,
       onDelta
     });
@@ -288,7 +403,7 @@ export class LunaAssistantService {
     return formatAnswerWithLocalSources(answer, hits.map(h => h.chunk.sourcePath));
   }
 
-  private async askViaYandex(question: string, onDelta?: (deltaText: string) => void): Promise<string> {
+  private async askViaYandex(question: string, onDelta?: (deltaText: string) => void, instruction?: string): Promise<string> {
     const folder = this.kb.getActiveFolder();
     if (!folder) throw new Error('Откройте папку (workspace) в VS Code.');
 
@@ -305,7 +420,7 @@ export class LunaAssistantService {
     }
 
     const client = new YandexAIStudioClient({ apiKey, openaiProject: cfg.yandexFolderId });
-    const instruction = 'Ты — технический ассистент по LuNA. Отвечай по-русски. Опирайся на базу знаний и указывай источники.';
+    const defaultInstruction = 'Ты — технический ассистент по LuNA. Отвечай по-русски. Опирайся на базу знаний и указывай источники.';
     const tools: any[] = [
       { type: 'file_search', vector_store_ids: [vectorStoreId], max_num_results: cfg.searchMaxResults || 6 }
     ];
@@ -322,7 +437,7 @@ export class LunaAssistantService {
         model: cfg.generationModelUri,
         previous_response_id: previous,
         input: [
-          { role: 'system', content: [{ type: 'input_text', text: instruction }] },
+          { role: 'system', content: [{ type: 'input_text', text: instruction || defaultInstruction }] },
           { role: 'user', content: [{ type: 'input_text', text: question }] }
         ],
         tool_choice: 'auto',
@@ -347,7 +462,7 @@ export class LunaAssistantService {
         model: cfg.generationModelUri,
         previous_response_id: previous,
         input: [
-          { role: 'system', content: [{ type: 'input_text', text: instruction }] },
+          { role: 'system', content: [{ type: 'input_text', text: instruction || defaultInstruction }] },
           { role: 'user', content: [{ type: 'input_text', text: question }] }
         ],
         tools,
@@ -373,7 +488,7 @@ export class LunaAssistantService {
 
     if (!wantSelection && !wantFile) return q;
 
-    const editor = vscode.window.activeTextEditor || this.lastActiveEditor || vscode.window.visibleTextEditors.find((e: vscode.TextEditor) => e?.document?.uri?.scheme === 'file');
+    const editor = this.getBestEditor();
     if (!editor) return q;
 
     const doc = editor.document;
@@ -402,6 +517,49 @@ export class LunaAssistantService {
       ? `\n\n---\nКонтекст из активного редактора (выделенный фрагмент)\nФайл: ${filePath}\nДиапазон: ${rangeStr}\nЯзык/тип: ${language}\n\nКод:\n\n`
       : `\n\n---\nКонтекст из активного редактора (текущий файл)\nФайл: ${filePath}\nДиапазон: ${rangeStr}\nЯзык/тип: ${language}\n\nКод:\n\n`;
     return q + header + '```' + fence + '\n' + code + '\n```';
+  }
+
+  private async collectStandardCheckContext(): Promise<StandardCheckContext> {
+    const editor = this.getBestEditor();
+    if (!editor) throw new Error('Нет активного редактора с файлом проекта.');
+    if (editor.document.uri.scheme !== 'file') throw new Error('Проверка стандарта поддерживается только для локальных файлов.');
+
+    const doc = editor.document;
+    const cfg = withDerivedDefaults(getAssistantConfig());
+    const filePath = vscode.workspace.asRelativePath(doc.uri, false);
+    const basename = path.basename(doc.uri.fsPath);
+    const isSelection = !!editor.selection && !editor.selection.isEmpty;
+    const primaryRange = isSelection
+      ? `L${editor.selection.start.line + 1}:${editor.selection.start.character + 1}–L${editor.selection.end.line + 1}:${editor.selection.end.character + 1}`
+      : `L1:1–L${doc.lineCount}:1`;
+    const primaryCode = clampTextByChars(isSelection ? doc.getText(editor.selection) : doc.getText(), cfg.editorContextMaxChars || 20000);
+    if (!primaryCode.trim()) throw new Error('Текущий файл пустой.');
+
+    const related = await collectRelatedFiles(doc.uri, basename, 3, Math.max(1800, Math.floor((cfg.editorContextMaxChars || 20000) / 6)));
+    const promptParts = [
+      `Primary file: ${filePath}`,
+      `Language: ${doc.languageId}`,
+      `Checked range: ${primaryRange}`,
+      '',
+      'Primary code:',
+      '```' + guessFence(doc.languageId, filePath) + '\n' + primaryCode + '\n```'
+    ];
+
+    if (related.length) {
+      promptParts.push('', 'Related nearby files from the project:');
+      for (const rf of related) {
+        promptParts.push(`[Related file: ${rf.label}]`);
+        promptParts.push('```' + rf.fence + '\n' + rf.text + '\n```');
+      }
+    }
+
+    const queryHint = `standard check ${basename} ${filePath}`;
+    return {
+      summary: `${filePath}${isSelection ? ' (selection)' : ''}`,
+      promptBlock: promptParts.join('\n'),
+      sourceLabels: [filePath, ...related.map(r => r.label)],
+      queryHint
+    };
   }
 
   async explainSelection(): Promise<void> {
@@ -459,6 +617,10 @@ export class LunaAssistantService {
     if (!this.output) this.output = vscode.window.createOutputChannel('LuNA Assistant');
     return this.output;
   }
+
+  private getBestEditor(): vscode.TextEditor | undefined {
+    return vscode.window.activeTextEditor || this.lastActiveEditor || vscode.window.visibleTextEditors.find((e: vscode.TextEditor) => e?.document?.uri?.scheme === 'file');
+  }
 }
 
 function extractAnswerAndSources(resp: any): { text: string; sources: SourceRef[] } {
@@ -498,6 +660,74 @@ function dedupeSources(srcs: SourceRef[]): SourceRef[] {
   return out;
 }
 
+
+function isAbortLikeError(err: any): boolean {
+  const name = String(err?.name || '');
+  const msg = String(err?.message || '');
+  return name === 'AbortError' || /aborted|abort/i.test(msg);
+}
+
+function normalizeLoopText(text: string): string {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/<think>|<\/think>/g, ' ')
+    .replace(/[`*_>#-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function detectLoopingOutput(text: string): boolean {
+  const tail = String(text || '').slice(-5000);
+  const norm = normalizeLoopText(tail);
+  if (norm.length < 800) return false;
+
+  for (const blockLen of [120, 180, 260, 360, 520]) {
+    if (norm.length < blockLen * 3) continue;
+    const a = norm.slice(-blockLen);
+    const b = norm.slice(-(blockLen * 2), -blockLen);
+    const c = norm.slice(-(blockLen * 3), -(blockLen * 2));
+    if (a && a === b && b === c) return true;
+  }
+
+  const lines = tail
+    .split(/\n+/)
+    .map(s => s.trim())
+    .filter(s => s.length >= 40)
+    .slice(-10)
+    .map(normalizeLoopText);
+  if (lines.length >= 4) {
+    const last = lines[lines.length - 1];
+    const repeats = lines.filter(line => line === last).length;
+    if (last.length >= 40 && repeats >= 3) return true;
+  }
+
+  return /(name, int, int, int, int,?\s*){8,}/i.test(tail);
+}
+
+function trimRepeatedTail(text: string): string {
+  let out = String(text || '');
+  for (const blockLen of [700, 560, 420, 320, 240, 180, 120]) {
+    if (out.length < blockLen * 3) continue;
+    const a = out.slice(-blockLen);
+    const b = out.slice(-(blockLen * 2), -blockLen);
+    const c = out.slice(-(blockLen * 3), -(blockLen * 2));
+    if (normalizeLoopText(a) && normalizeLoopText(a) === normalizeLoopText(b) && normalizeLoopText(b) === normalizeLoopText(c)) {
+      out = out.slice(0, -(blockLen * 2));
+      break;
+    }
+  }
+  return out.trimEnd();
+}
+
+function sanitizeVibeThinkerAnswer(answer: string, loopStopped: boolean): string {
+  let text = trimRepeatedTail(String(answer || ''));
+  if (text.length > 24000) text = text.slice(0, 24000).trimEnd() + '\n\n[Ответ был укорочен из-за слишком большого объёма.]';
+  if (loopStopped && !text.includes('модель начала циклически повторять')) {
+    text += '\n\n[Ответ был принудительно остановлен, потому что модель начала циклически повторять один и тот же текст.]';
+  }
+  return text;
+}
+
 function formatAnswerWithSources(answer: string, sources: SourceRef[]): string {
   const base = (answer || '').trim();
   if (!sources.length) return base;
@@ -510,7 +740,7 @@ function formatAnswerWithSources(answer: string, sources: SourceRef[]): string {
 function formatAnswerWithLocalSources(answer: string, sources: string[]): string {
   const uniq = Array.from(new Set(sources.filter(Boolean)));
   if (!uniq.length) return (answer || '').trim();
-  return `${(answer || '').trim()}\n\nИсточники (локальный индекс):\n${uniq.map((s, i) => `${i + 1}. ${s}`).join('\n')}`;
+  return `${(answer || '').trim()}\n\nИсточники:\n${uniq.map((s, i) => `${i + 1}. ${s}`).join('\n')}`;
 }
 
 function clampTextByChars(text: string, maxChars: number): string {
@@ -520,7 +750,10 @@ function clampTextByChars(text: string, maxChars: number): string {
 
 function guessFence(language: string, filePath: string): string {
   if (language === 'cpp' || /\.(cc|cpp|cxx|hpp|hh|h)$/i.test(filePath)) return 'cpp';
+  if (language === 'json' || /manifest(\.json)?$/i.test(filePath) || /\.(clif|cpf|jaz|json)$/i.test(filePath)) return 'json';
   if (language === 'luna' || /\.fa$/i.test(filePath)) return 'luna';
+  if (/\.(sh|bash)$/i.test(filePath)) return 'bash';
+  if (/\.py$/i.test(filePath)) return 'python';
   return language || '';
 }
 
@@ -551,4 +784,57 @@ function abortSignalFromCancellationToken(token: vscode.CancellationToken): Abor
   if (token.isCancellationRequested) c.abort();
   token.onCancellationRequested(() => c.abort());
   return c.signal;
+}
+
+async function collectRelatedFiles(docUri: vscode.Uri, basename: string, maxFiles: number, maxCharsPerFile: number): Promise<Array<{ label: string; text: string; fence: string }>> {
+  const dir = path.dirname(docUri.fsPath);
+  let entries: string[] = [];
+  try {
+    entries = await fs.readdir(dir);
+  } catch {
+    return [];
+  }
+  const normalizedBase = basename.toLowerCase();
+  const stem = basename.replace(/\.[^.]+$/, '').toLowerCase();
+  const allowedExts = new Set(['.json', '.clif', '.cpf', '.jaz', '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.py', '.sh', '.txt', '.md']);
+  const picks: string[] = [];
+
+  const addIf = (name: string) => {
+    if (name === basename) return;
+    if (picks.includes(name)) return;
+    const ext = path.extname(name).toLowerCase();
+    if (name.toLowerCase() === 'manifest' || name.toLowerCase() === 'manifest.json' || allowedExts.has(ext)) picks.push(name);
+  };
+
+  for (const name of entries) {
+    const lower = name.toLowerCase();
+    if (lower === 'manifest' || lower === 'manifest.json') addIf(name);
+  }
+  for (const name of entries) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith(stem + '.') || lower === stem) addIf(name);
+    if ((normalizedBase === 'manifest' || normalizedBase === 'manifest.json') && allowedExts.has(path.extname(lower))) addIf(name);
+  }
+  for (const name of entries) {
+    addIf(name);
+    if (picks.length >= maxFiles) break;
+  }
+
+  const out: Array<{ label: string; text: string; fence: string }> = [];
+  for (const name of picks.slice(0, maxFiles)) {
+    const abs = path.join(dir, name);
+    try {
+      const st = await fs.stat(abs);
+      if (!st.isFile() || st.size > 256 * 1024) continue;
+      const raw = await fs.readFile(abs, 'utf8');
+      out.push({
+        label: name,
+        text: clampTextByChars(raw, maxCharsPerFile),
+        fence: guessFence('', name)
+      });
+    } catch {
+      // ignore unreadable sibling
+    }
+  }
+  return out;
 }

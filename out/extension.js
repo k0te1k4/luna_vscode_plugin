@@ -89,7 +89,8 @@ function activate(context) {
     const assistant = new service_1.LunaAssistantService(context, kbService);
     const panel = new panel_1.AssistantPanel(context, {
         onAsk: async (q, onDelta) => assistant.ask(q, onDelta),
-        onReindex: async () => assistant.reindexWiki()
+        onReindex: async () => assistant.reindexWiki(),
+        onCheckStandard: async (onDelta) => assistant.checkCodeAgainstStandard(onDelta)
     });
     // --- Commands (MUST match package.json exactly) ---
     context.subscriptions.push(vscode.commands.registerCommand('luna.assistant.open', async () => {
@@ -122,6 +123,15 @@ function activate(context) {
         var _a;
         try {
             await assistant.setApiKeyInteractively();
+        }
+        catch (err) {
+            vscode.window.showErrorMessage((_a = err === null || err === void 0 ? void 0 : err.message) !== null && _a !== void 0 ? _a : String(err));
+        }
+    }), vscode.commands.registerCommand('luna.assistant.checkStandard', async () => {
+        var _a;
+        try {
+            panel.show();
+            await panel.runCheckStandard();
         }
         catch (err) {
             vscode.window.showErrorMessage((_a = err === null || err === void 0 ? void 0 : err.message) !== null && _a !== void 0 ? _a : String(err));

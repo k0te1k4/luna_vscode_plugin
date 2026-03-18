@@ -10,7 +10,7 @@ import { extractPdfText } from './pdf';
 export type OpenTarget = { version: string; category: KbCategory; key: string };
 
 export class KnowledgeBaseService {
-  private get cfg() { return getKbConfig(); }
+  private readonly cfg = getKbConfig();
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly storage: KnowledgeBaseStorage) {}
 

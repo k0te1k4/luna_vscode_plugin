@@ -3,7 +3,6 @@ import * as vscode from 'vscode';
 export type AssistantPanelCallbacks = {
   onAsk: (question: string, onDelta?: (deltaText: string) => void) => Promise<string>;
   onReindex: () => Promise<void>;
-  onCheckStandard: (onDelta?: (deltaText: string) => void) => Promise<string>;
 };
 
 export class AssistantPanel {
@@ -39,6 +38,7 @@ export class AssistantPanel {
           const q = String(msg.question ?? '').trim();
           if (!q) return;
           const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+          // Tell UI to create a placeholder message that we'll stream into.
           webview.postMessage({ type: 'answerStart', requestId });
           const a = await this.cb.onAsk(q, deltaText => {
             webview.postMessage({ type: 'answerDelta', requestId, delta: deltaText });
@@ -47,22 +47,6 @@ export class AssistantPanel {
         } else if (msg?.type === 'reindex') {
           await this.cb.onReindex();
           webview.postMessage({ type: 'system', text: '✅ Индекс базы знаний обновлён.' });
-        } else if (msg?.type === 'checkStandard') {
-          const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-          webview.postMessage({ type: 'answerStart', requestId });
-          const a = await this.cb.onCheckStandard(deltaText => {
-            webview.postMessage({ type: 'answerDelta', requestId, delta: deltaText });
-          });
-          webview.postMessage({ type: 'answerDone', requestId, answer: a });
-        } else if (msg?.type === 'previewMarkdown') {
-          const raw = String(msg.text ?? '');
-          const content = raw.trim() || '_Ответ ассистента пуст._';
-          const doc = await vscode.workspace.openTextDocument({
-            language: 'markdown',
-            content
-          });
-          await vscode.window.showTextDocument(doc, { preview: false, viewColumn: vscode.ViewColumn.Beside });
-          await vscode.commands.executeCommand('markdown.showPreviewToSide', doc.uri);
         }
       } catch (e: any) {
         webview.postMessage({ type: 'error', text: e?.message ?? String(e) });
@@ -70,7 +54,17 @@ export class AssistantPanel {
     });
   }
 
+  /**
+   * Run an "ask" from the extension side (e.g. from a command), but render the result inside the chat panel.
+   */
   async runAsk(question: string): Promise<void> {
+    await this.runCustom(question, onDelta => this.cb.onAsk(String(question ?? '').trim(), onDelta));
+  }
+
+  async runCustom(
+    question: string,
+    runner: (onDelta?: (deltaText: string) => void) => Promise<string>
+  ): Promise<void> {
     const q = String(question ?? '').trim();
     if (!q) return;
 
@@ -78,12 +72,14 @@ export class AssistantPanel {
     if (!this.panel) return;
 
     const webview = this.panel.webview;
+
+    // Show the user's message in the chat.
     webview.postMessage({ type: 'user', text: 'Вы: ' + q });
 
     const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     webview.postMessage({ type: 'answerStart', requestId });
     try {
-      const a = await this.cb.onAsk(q, deltaText => {
+      const a = await runner(deltaText => {
         webview.postMessage({ type: 'answerDelta', requestId, delta: deltaText });
       });
       webview.postMessage({ type: 'answerDone', requestId, answer: a });
@@ -91,29 +87,10 @@ export class AssistantPanel {
       webview.postMessage({ type: 'error', text: e?.message ?? String(e) });
     }
   }
-
-  async runCheckStandard(): Promise<void> {
-    if (!this.panel) this.show();
-    if (!this.panel) return;
-
-    const webview = this.panel.webview;
-    webview.postMessage({ type: 'system', text: '⏳ Проверяю код на соответствие стандарту LuNA…' });
-
-    const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    webview.postMessage({ type: 'answerStart', requestId });
-    try {
-      const a = await this.cb.onCheckStandard(deltaText => {
-        webview.postMessage({ type: 'answerDelta', requestId, delta: deltaText });
-      });
-      webview.postMessage({ type: 'answerDone', requestId, answer: a });
-    } catch (e: any) {
-      webview.postMessage({ type: 'error', text: e?.message ?? String(e) });
-    }
-  }
-
 }
 
 function getHtml(): string {
+  // Minimal webview UI (no frameworks).
   return `<!doctype html>
 <html lang="ru">
 <head>
@@ -136,8 +113,6 @@ function getHtml(): string {
 <body>
   <header>
     <h1>LuNA AI Assistant (RAG по базе знаний)</h1>
-    <button id="checkStandard">Check standard</button>
-    <button id="previewMd">Preview last answer</button>
     <button id="reindex">Reindex knowledge base</button>
   </header>
   <div id="log"></div>
@@ -151,10 +126,6 @@ function getHtml(): string {
     const q = document.getElementById('q');
     const btn = document.getElementById('ask');
     const reindex = document.getElementById('reindex');
-    const previewMd = document.getElementById('previewMd');
-    const checkStandard = document.getElementById('checkStandard');
-
-    let lastAssistantText = '';
 
     function add(text, cls) {
       const p = document.createElement('p');
@@ -181,13 +152,6 @@ function getHtml(): string {
       add('⏳ Перестраиваю индекс базы знаний…');
       vscode.postMessage({ type: 'reindex' });
     });
-    previewMd.addEventListener('click', () => {
-      vscode.postMessage({ type: 'previewMarkdown', text: lastAssistantText });
-    });
-    checkStandard.addEventListener('click', () => {
-      add('⏳ Проверяю код на соответствие стандарту LuNA…');
-      vscode.postMessage({ type: 'checkStandard' });
-    });
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
@@ -201,7 +165,6 @@ function getHtml(): string {
         if (s) {
           s.text += (msg.delta || '');
           s.el.textContent = 'Ассистент: ' + s.text;
-          lastAssistantText = s.text;
           log.scrollTop = log.scrollHeight;
         }
       }
@@ -210,19 +173,17 @@ function getHtml(): string {
         if (s) {
           const finalText = (msg.answer || '').trim();
           s.el.textContent = 'Ассистент: ' + finalText;
-          lastAssistantText = finalText || s.text || '';
           streaming.delete(msg.requestId);
         } else {
-          const finalText = msg.answer || '';
-          add('Ассистент: ' + finalText);
-          lastAssistantText = finalText;
+          add('Ассистент: ' + (msg.answer||''));
         }
       }
+      if (msg?.type === 'user') add(msg.text, 'me');
       if (msg?.type === 'system') add(msg.text);
       if (msg?.type === 'error') add('Ошибка: ' + msg.text, 'err');
     });
 
-    add('Подсказка: чат остаётся сырым и максимально стабильным. Кнопка Preview last answer открывает последний ответ ассистента в штатном markdown preview VS Code. Если ассистент выключен, включите настройку luna.assistant.enabled и настройте backend.');
+    add('Подсказка: можно писать “в текущем файле/в открытой программе/в редакторе” — ассистент сам приложит код из активного редактора. Если ассистент выключен, включите настройку luna.assistant.enabled и задайте API key командой “LuNA: Set Yandex API Key”.');
   </script>
 </body>
 </html>`;

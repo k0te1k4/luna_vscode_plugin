@@ -68,8 +68,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   const panel = new AssistantPanel(context, {
     onAsk: async (q, onDelta) => assistant.ask(q, onDelta),
-    onReindex: async () => assistant.reindexWiki(),
-    onCheckStandard: async onDelta => assistant.checkCodeAgainstStandard(onDelta)
+    onReindex: async () => assistant.reindexWiki()
   });
 
   // --- Commands (MUST match package.json exactly) ---
@@ -108,16 +107,6 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
 
-
-    vscode.commands.registerCommand('luna.assistant.checkStandard', async () => {
-      try {
-        panel.show();
-        await panel.runCheckStandard();
-      } catch (err: any) {
-        vscode.window.showErrorMessage(err?.message ?? String(err));
-      }
-    }),
-
     // NEW: explain selection
     vscode.commands.registerCommand('luna.assistant.explainSelection', async () => {
       try {
@@ -135,6 +124,17 @@ export function activate(context: vscode.ExtensionContext) {
         panel.show();
         // Use the chat UI, and let the service automatically attach the current file.
         await panel.runAsk('Объясни, что делает код в текущем файле.');
+      } catch (err: any) {
+        vscode.window.showErrorMessage(err?.message ?? String(err));
+      }
+    }),
+
+    vscode.commands.registerCommand('luna.assistant.checkStandards', async () => {
+      try {
+        panel.show();
+        await panel.runCustom('Проверь текущий .fa файл на соответствие стандартам LuNA.', onDelta =>
+          assistant.checkFileAgainstStandards(onDelta)
+        );
       } catch (err: any) {
         vscode.window.showErrorMessage(err?.message ?? String(err));
       }
